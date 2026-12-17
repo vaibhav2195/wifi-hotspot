@@ -63,6 +63,9 @@ On Linux, default desktop tools (like GNOME Settings and basic NetworkManager pr
 - **Cross-Distro Compatibility**: Tested and engineered for **Arch Linux**, **Ubuntu/Debian**, and **Fedora**, including zero-collision `dnsmasq` binding that avoids port 53 conflicts with `systemd-resolved`.
 - **Automatic Band & Channel Matching**: Automatically tunes the Hotspot channel and frequency band (2.4 GHz vs 5 GHz) to match your active Wi-Fi connection, preventing hardware synthesizer conflicts.
 - **DFS Radar Protection Handling**: Intelligently identifies DFS channels (52–144) where AP beaconing is prohibited by regulation and driver firmware, seamlessly selecting compatible alternative channels.
+- **Remembers Your Settings**: Hotspot name, password, band/channel, interface, connection limit and blocked devices are saved automatically and restored on the next launch (`/etc/wifi-hotspot/settings.conf`, root-only, when run via pkexec; `~/.config/wifi-hotspot/settings.conf` otherwise).
+- **System Tray & Background Mode**: A tray icon (StatusNotifierItem) lets you show/hide the window, start/stop the hotspot and quit. Closing the window keeps the app and hotspot running in the tray (can be turned off). Without a tray host, closing the window quits and stops the hotspot.
+- **Start on Login**: A toggle adds an autostart entry (`~/.config/autostart/wifi-hotspot.desktop`) that launches the app hidden in the tray when you log in.
 - **Desktop Application & Polkit Integration**: Built-in `.desktop` entry and PolicyKit rule allowing users to launch the app directly from their Linux application menu with a graphical password prompt.
 
 ---
