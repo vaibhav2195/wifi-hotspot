@@ -13,8 +13,129 @@ enum BandMode {
     Force5GHz,
 }
 
+/// Static fallback used only when the live regulatory data from `iw` is unavailable.
 fn is_dfs_channel(channel: u32) -> bool {
     (52..=144).contains(&channel)
+}
+
+/// Per-channel regulatory flags as reported by the kernel (`iw phy <phy> info`).
+#[derive(Clone, Copy, Debug, Default)]
+struct ChannelFlags {
+    disabled: bool,
+    no_ir: bool,
+    radar: bool,
+}
+
+/// Channel number -> flags for 2.4 GHz and 5 GHz (6 GHz is skipped because its
+/// channel numbers overlap with 2.4 GHz and this app does not run 6 GHz APs).
+type ChannelMap = std::collections::BTreeMap<u32, ChannelFlags>;
+
+/// Read the live regulatory channel flags for the phy that owns `interface`.
+fn query_channel_flags(interface: &str) -> ChannelMap {
+    let mut phy_args: Vec<String> = vec!["list".to_string()];
+    if let Ok(out) = Command::new("iw").args(["dev", interface, "info"]).output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(idx) = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("wiphy ").map(|v| v.trim().to_string()))
+        {
+            phy_args = vec!["phy".to_string(), format!("phy{}", idx), "info".to_string()];
+        }
+    }
+
+    let mut map = ChannelMap::new();
+    let Ok(out) = Command::new("iw").args(&phy_args).output() else {
+        return map;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut in_first_wiphy = false;
+    for line in text.lines() {
+        if line.starts_with("Wiphy ") {
+            // With `iw list`, only use the first phy.
+            if in_first_wiphy {
+                break;
+            }
+            in_first_wiphy = true;
+            continue;
+        }
+        // Lines look like: "* 5180.0 MHz [36] (22.0 dBm) (no IR)"
+        let l = line.trim();
+        let Some(rest) = l.strip_prefix("* ") else { continue };
+        let Some(mhz_pos) = rest.find(" MHz [") else { continue };
+        let freq: f32 = match rest[..mhz_pos].trim().parse() {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        if freq >= 5925.0 {
+            continue;
+        }
+        let after = &rest[mhz_pos + " MHz [".len()..];
+        let Some(close) = after.find(']') else { continue };
+        let Ok(ch) = after[..close].parse::<u32>() else { continue };
+        let flags_txt = after[close + 1..].to_ascii_lowercase();
+        map.insert(
+            ch,
+            ChannelFlags {
+                disabled: flags_txt.contains("disabled"),
+                no_ir: flags_txt.contains("no ir")
+                    || flags_txt.contains("passive scan")
+                    || flags_txt.contains("no ibss"),
+                radar: flags_txt.contains("radar detection"),
+            },
+        );
+    }
+    map
+}
+
+/// Why a channel cannot host an AP, or `None` if AP mode is allowed on it.
+fn ap_restriction(channel: u32, flags: &ChannelMap) -> Option<&'static str> {
+    if flags.is_empty() {
+        // No live data: fall back to the static DFS range.
+        return if is_dfs_channel(channel) { Some("DFS/radar") } else { None };
+    }
+    match flags.get(&channel) {
+        None => Some("not supported by adapter"),
+        Some(f) if f.disabled => Some("disabled"),
+        Some(f) if f.radar => Some("DFS/radar"),
+        Some(f) if f.no_ir => Some("no-IR (no AP beaconing)"),
+        Some(_) => None,
+    }
+}
+
+/// 6 GHz channel numbers overlap 2.4/5 GHz ones (e.g. 6 GHz ch 149), so the
+/// frequency decides the band. 6 GHz is not supported for AP mode by this app
+/// (and is no-IR on most client adapters).
+fn is_6ghz_freq(freq_mhz: u32) -> bool {
+    freq_mhz >= 5925
+}
+
+/// Like `ap_restriction`, but also uses the frequency (when known, i.e. > 0).
+fn channel_restriction(channel: u32, freq_mhz: u32, flags: &ChannelMap) -> Option<&'static str> {
+    if is_6ghz_freq(freq_mhz) {
+        return Some("6 GHz (AP not supported)");
+    }
+    ap_restriction(channel, flags)
+}
+
+fn is_ap_restricted(channel: u32, flags: &ChannelMap) -> bool {
+    ap_restriction(channel, flags).is_some()
+}
+
+/// AP-capable channels for a band, from live data (or a safe static list).
+fn allowed_ap_channels(five_ghz: bool, flags: &ChannelMap) -> Vec<u32> {
+    let fallback: &[u32] = if five_ghz {
+        &[36, 40, 44, 48, 149, 153, 157, 161, 165]
+    } else {
+        &[1, 6, 11]
+    };
+    if flags.is_empty() {
+        return fallback.to_vec();
+    }
+    flags
+        .keys()
+        .copied()
+        .filter(|&ch| is_5ghz_channel(ch) == five_ghz && !is_ap_restricted(ch, flags))
+        .collect()
 }
 
 fn is_5ghz_channel(channel: u32) -> bool {
@@ -50,19 +171,100 @@ struct BlockedMacEntry {
     blocked_at: String,
 }
 
+/// Socket the running instance listens on. Root instances (the normal pkexec case)
+/// use /run so unprivileged users cannot squat the path; otherwise a per-user path.
+fn instance_socket_path(as_root: bool) -> std::path::PathBuf {
+    if as_root {
+        return std::path::PathBuf::from("/run/wifi-hotspot.sock");
+    }
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => std::path::Path::new(&dir).join("wifi-hotspot.sock"),
+        _ => {
+            let uid = Command::new("id")
+                .arg("-u")
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            std::path::PathBuf::from(format!("/tmp/wifi-hotspot-{}.sock", uid))
+        }
+    }
+}
+
+/// Ask an already-running instance to bring its window to the front.
+/// Returns true if one answered.
+fn activate_existing_instance() -> bool {
+    use std::io::Write;
+    for path in [instance_socket_path(true), instance_socket_path(false)] {
+        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&path) {
+            let _ = stream.write_all(b"activate\n");
+            return true;
+        }
+    }
+    false
+}
+
+/// Claim the single-instance socket. A leftover socket from a crashed run is
+/// replaced (we only get here after connecting to it failed).
+fn claim_instance_socket() -> Option<(std::os::unix::net::UnixListener, std::path::PathBuf)> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = instance_socket_path(HotspotApp::is_root());
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path).ok()?;
+    // Let the unprivileged launcher reach a root-owned instance.
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
+    Some((listener, path))
+}
+
 fn main() -> Result<(), eframe::Error> {
+    // Used by the launcher before pkexec: exit 0 if an instance was activated, 1 otherwise.
+    if std::env::args().any(|a| a == "--activate-existing") {
+        std::process::exit(if activate_existing_instance() { 0 } else { 1 });
+    }
+
+    if activate_existing_instance() {
+        eprintln!("Wi-Fi Hotspot is already running; brought the existing window to the front.");
+        return Ok(());
+    }
+    let instance = claim_instance_socket();
+    let instance_listener = instance.as_ref().and_then(|(l, _)| l.try_clone().ok());
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([480.0, 580.0])
             .with_min_inner_size([380.0, 320.0])
-            .with_title("Linux Wi-Fi Hotspot"),
+            .with_title("Linux Wi-Fi Hotspot")
+            .with_app_id("wifi-hotspot"),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Hotspot App",
         options,
-        Box::new(|_cc| Ok(Box::new(HotspotApp::default()))),
-    )
+        Box::new(move |cc| {
+            if let Some(listener) = instance_listener {
+                let ctx = cc.egui_ctx.clone();
+                thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        if stream.is_err() {
+                            continue;
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Informational,
+                        ));
+                        ctx.request_repaint();
+                    }
+                });
+            }
+            Ok(Box::new(HotspotApp::default()))
+        }),
+    );
+
+    if let Some((_, path)) = instance {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 struct HotspotApp {
@@ -82,8 +284,10 @@ struct HotspotApp {
     is_running: Arc<Mutex<bool>>,
     active_ssid: String,
     active_channel: u32,
+    active_freq_mhz: u32,
     active_mode: &'static str,
     available_network_channels: Vec<AvailableChannel>,
+    channel_flags: ChannelMap,
     driver_name: String,
     connected_devices: Arc<Mutex<Vec<ConnectedDevice>>>,
     blocked_macs: Arc<Mutex<Vec<BlockedMacEntry>>>,
@@ -95,9 +299,11 @@ impl Default for HotspotApp {
         let detected = Self::detect_wireless_interfaces();
         let default_iface = detected.first().cloned().unwrap_or_else(|| "wlan0".to_string());
         let driver_name = Self::detect_driver_name(&default_iface);
-        let (ssid, ch, mode, _) = Self::detect_active_wifi_details(&default_iface);
+        let channel_flags = query_channel_flags(&default_iface);
+        let active_freq = Self::get_current_freq_mhz(&default_iface);
+        let (ssid, ch, mode, _) = Self::detect_active_wifi_details(&default_iface, &channel_flags);
         let network_channels = if !ssid.is_empty() {
-            Self::scan_channels_for_ssid(&ssid)
+            Self::scan_channels_for_ssid(&ssid, &channel_flags)
         } else {
             Vec::new()
         };
@@ -119,8 +325,10 @@ impl Default for HotspotApp {
             is_running: Arc::new(Mutex::new(false)),
             active_ssid: ssid,
             active_channel: ch,
+            active_freq_mhz: active_freq,
             active_mode: mode,
             available_network_channels: network_channels,
+            channel_flags,
             driver_name,
             connected_devices: Arc::new(Mutex::new(Vec::new())),
             blocked_macs: Arc::new(Mutex::new(Vec::new())),
@@ -503,22 +711,32 @@ impl eframe::App for HotspotApp {
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(&mut self.custom_channel, "Auto".to_string(), "Auto");
                                     match self.band_mode {
-                                        BandMode::Force2_4GHz => {
-                                            for ch in [1, 6, 11] {
+                                        BandMode::Force2_4GHz | BandMode::Force5GHz => {
+                                            let five = self.band_mode == BandMode::Force5GHz;
+                                            let band = if five { "5 GHz" } else { "2.4 GHz" };
+                                            let chans = allowed_ap_channels(five, &self.channel_flags);
+                                            if chans.is_empty() {
+                                                ui.label(format!("No AP-capable {} channels in current regulatory domain", band));
+                                            }
+                                            for ch in chans {
                                                 ui.selectable_value(
                                                     &mut self.custom_channel,
                                                     ch.to_string(),
-                                                    format!("Channel {} (2.4 GHz)", ch),
+                                                    format!("Channel {} ({})", ch, band),
                                                 );
                                             }
-                                        }
-                                        BandMode::Force5GHz => {
-                                            for ch in [36, 40, 44, 48, 149, 153, 157, 161, 165] {
-                                                let band_name = if ch <= 48 { "U-NII-1" } else { "U-NII-3" };
-                                                ui.selectable_value(
-                                                    &mut self.custom_channel,
-                                                    ch.to_string(),
-                                                    format!("Channel {} (5 GHz {})", ch, band_name),
+                                            // Show restricted channels greyed out so users know why they're missing.
+                                            let restricted: Vec<(u32, &'static str)> = self
+                                                .channel_flags
+                                                .keys()
+                                                .copied()
+                                                .filter(|c| is_5ghz_channel(*c) == five)
+                                                .filter_map(|c| ap_restriction(c, &self.channel_flags).map(|r| (c, r)))
+                                                .collect();
+                                            for (ch, reason) in restricted {
+                                                ui.add_enabled(
+                                                    false,
+                                                    egui::Button::new(format!("Channel {} — {}", ch, reason)).frame(false),
                                                 );
                                             }
                                         }
@@ -532,10 +750,10 @@ impl eframe::App for HotspotApp {
                         ui.add_space(4.0);
                         ui.checkbox(
                             &mut self.auto_resolve_dfs,
-                            "Auto-switch Wi-Fi when active channel is DFS restricted",
+                            "Auto-switch Wi-Fi when active channel is AP-restricted (DFS / no-IR)",
                         )
                         .on_hover_text(
-                            "If connected Wi-Fi is on a radar/DFS channel (e.g. 52, 104, 120), automatically switch to a non-DFS channel for the hotspot.",
+                            "If connected Wi-Fi is on a channel where AP mode is not allowed (radar/DFS or no-IR, as reported by the kernel's regulatory data), automatically switch to an AP-capable channel for the hotspot.",
                         );
 
                         ui.add_space(6.0);
@@ -543,7 +761,12 @@ impl eframe::App for HotspotApp {
                         ui.add_space(4.0);
 
                         // Live Active Connection Diagnostics
-                        let is_dfs = is_dfs_channel(self.active_channel);
+                        let restriction = if self.active_channel > 0 {
+                            channel_restriction(self.active_channel, self.active_freq_mhz, &self.channel_flags)
+                        } else {
+                            None
+                        };
+                        let is_dfs = restriction.is_some();
                         ui.label(egui::RichText::new("Live Wi-Fi Connection Details:").strong());
                         ui.group(|ui| {
                             ui.horizontal(|ui| {
@@ -551,7 +774,13 @@ impl eframe::App for HotspotApp {
                                 if self.active_ssid.is_empty() {
                                     ui.label(egui::RichText::new("Not connected").italics().color(egui::Color32::GRAY));
                                 } else {
-                                    let band_label = if self.active_mode == "a" { "5 GHz" } else { "2.4 GHz" };
+                                    let band_label = if is_6ghz_freq(self.active_freq_mhz) {
+                                        "6 GHz"
+                                    } else if self.active_mode == "a" {
+                                        "5 GHz"
+                                    } else {
+                                        "2.4 GHz"
+                                    };
                                     ui.label(egui::RichText::new(format!(
                                         "{} (Ch {}, {})",
                                         self.active_ssid, self.active_channel, band_label
@@ -559,7 +788,7 @@ impl eframe::App for HotspotApp {
 
                                     if is_dfs {
                                         ui.label(
-                                            egui::RichText::new("⚠️ DFS Restricted")
+                                            egui::RichText::new(format!("⚠️ AP Restricted ({})", restriction.unwrap_or("")))
                                                 .color(egui::Color32::from_rgb(255, 175, 50))
                                                 .strong(),
                                         );
@@ -573,8 +802,9 @@ impl eframe::App for HotspotApp {
                                 ui.add_space(2.0);
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Channel {} is in the DFS radar range. Wireless regulations forbid AP mode beaconing on DFS channels.",
-                                        self.active_channel
+                                        "Channel {} is {} in the current regulatory domain. AP mode cannot beacon on this channel.",
+                                        self.active_channel,
+                                        restriction.unwrap_or("restricted")
                                     ))
                                     .small()
                                     .color(egui::Color32::from_rgb(255, 190, 80)),
@@ -586,7 +816,7 @@ impl eframe::App for HotspotApp {
                                         for ch_opt in &self.available_network_channels {
                                             if ch_opt.is_dfs {
                                                 ui.label(
-                                                    egui::RichText::new(format!("Ch {} (DFS)", ch_opt.channel))
+                                                    egui::RichText::new(format!("Ch {} (restricted)", ch_opt.channel))
                                                         .small()
                                                         .color(egui::Color32::GRAY),
                                                 );
@@ -698,12 +928,14 @@ impl HotspotApp {
 
     fn refresh_wifi_info(&mut self) {
         self.driver_name = Self::detect_driver_name(&self.interface);
-        let (ssid, ch, mode, _) = Self::detect_active_wifi_details(&self.interface);
+        self.channel_flags = query_channel_flags(&self.interface);
+        let (ssid, ch, mode, _) = Self::detect_active_wifi_details(&self.interface, &self.channel_flags);
         self.active_ssid = ssid.clone();
         self.active_channel = ch;
+        self.active_freq_mhz = Self::get_current_freq_mhz(&self.interface);
         self.active_mode = mode;
         self.available_network_channels = if !ssid.is_empty() {
-            Self::scan_channels_for_ssid(&ssid)
+            Self::scan_channels_for_ssid(&ssid, &self.channel_flags)
         } else {
             Vec::new()
         };
@@ -758,7 +990,30 @@ impl HotspotApp {
         (6, "g")
     }
 
-    fn detect_active_wifi_details(interface: &str) -> (String, u32, &'static str, bool) {
+    /// Frequency (MHz) of the station's current channel, from `iw dev <if> info`
+    /// ("channel 36 (5180 MHz), width: ..."). 0 if unknown.
+    fn get_current_freq_mhz(interface: &str) -> u32 {
+        let Ok(out) = Command::new("iw").args(["dev", interface, "info"]).output() else {
+            return 0;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with("channel ") {
+                if let Some(open) = line.find('(') {
+                    let freq = line[open + 1..]
+                        .split_whitespace()
+                        .next()
+                        .and_then(|f| f.parse::<f32>().ok())
+                        .unwrap_or(0.0);
+                    return freq as u32;
+                }
+            }
+        }
+        0
+    }
+
+    fn detect_active_wifi_details(interface: &str, flags: &ChannelMap) -> (String, u32, &'static str, bool) {
         let (ch, mode) = Self::get_current_channel_and_mode(interface);
         let mut ssid = String::new();
         let output = Command::new("iw").args(["dev", interface, "link"]).output();
@@ -772,11 +1027,12 @@ impl HotspotApp {
                 }
             }
         }
-        let is_dfs = is_dfs_channel(ch);
-        (ssid, ch, mode, is_dfs)
+        let freq = Self::get_current_freq_mhz(interface);
+        let is_restricted = ch > 0 && channel_restriction(ch, freq, flags).is_some();
+        (ssid, ch, mode, is_restricted)
     }
 
-    fn scan_channels_for_ssid(target_ssid: &str) -> Vec<AvailableChannel> {
+    fn scan_channels_for_ssid(target_ssid: &str, flags: &ChannelMap) -> Vec<AvailableChannel> {
         let mut results = Vec::new();
         let output = Command::new("nmcli")
             .args(["-t", "-f", "BSSID,SSID,CHAN,FREQ", "dev", "wifi", "list"])
@@ -801,12 +1057,15 @@ impl HotspotApp {
                                 .and_then(|f| f.parse::<u32>().ok())
                                 .unwrap_or(0);
 
-                            if !results.iter().any(|c: &AvailableChannel| c.channel == ch) {
+                            if !results
+                                .iter()
+                                .any(|c: &AvailableChannel| c.channel == ch && is_6ghz_freq(c.freq_mhz) == is_6ghz_freq(freq))
+                            {
                                 results.push(AvailableChannel {
                                     channel: ch,
                                     freq_mhz: freq,
-                                    is_5ghz: is_5ghz_channel(ch),
-                                    is_dfs: is_dfs_channel(ch),
+                                    is_5ghz: is_5ghz_channel(ch) && !is_6ghz_freq(freq),
+                                    is_dfs: channel_restriction(ch, freq, flags).is_some(),
                                     bssid,
                                     ssid: ssid.clone(),
                                 });
@@ -817,7 +1076,7 @@ impl HotspotApp {
             }
         }
 
-        // Sort prioritizing 5GHz non-DFS, then 2.4GHz non-DFS, then DFS
+        // Sort prioritizing AP-capable 5GHz, then AP-capable 2.4GHz, then restricted
         results.sort_by_key(|c| {
             if c.is_dfs {
                 2
@@ -1155,17 +1414,23 @@ impl HotspotApp {
             let _ = Command::new("iptables").args(["-t", "nat", "-D", "POSTROUTING", "-o", &interface, "-j", "MASQUERADE"]).output();
 
             // Detect current Wi-Fi details
-            let (active_ssid, mut auto_ch, mut auto_mode, _) = Self::detect_active_wifi_details(&interface);
+            // Re-read live regulatory flags: they can change after association (self-managed regdom).
+            let channel_flags = query_channel_flags(&interface);
+            let (active_ssid, mut auto_ch, mut auto_mode, active_restricted) =
+                Self::detect_active_wifi_details(&interface, &channel_flags);
+            let active_reason =
+                channel_restriction(auto_ch, Self::get_current_freq_mhz(&interface), &channel_flags)
+                    .unwrap_or("restricted");
 
-            // Check DFS conflict
-            if band_mode == BandMode::Auto && is_dfs_channel(auto_ch) {
+            // Check DFS / no-IR conflict
+            if band_mode == BandMode::Auto && active_restricted {
                 if auto_resolve_dfs {
-                    let candidates = Self::scan_channels_for_ssid(&active_ssid);
+                    let candidates = Self::scan_channels_for_ssid(&active_ssid, &channel_flags);
                     if let Some(target) = candidates.iter().find(|c| !c.is_dfs) {
                         let band_desc = if target.is_5ghz { "5 GHz" } else { "2.4 GHz" };
                         *status_arc.lock().unwrap() = format!(
-                            "Channel {} is DFS restricted. Switching Wi-Fi to {} (Ch {}) for '{}'...",
-                            auto_ch, band_desc, target.channel, active_ssid
+                            "Channel {} is AP-restricted ({}). Switching Wi-Fi to {} (Ch {}) for '{}'...",
+                            auto_ch, active_reason, band_desc, target.channel, active_ssid
                         );
                         ctx.request_repaint();
 
@@ -1177,7 +1442,8 @@ impl HotspotApp {
                                 for _ in 0..16 {
                                     std::thread::sleep(std::time::Duration::from_millis(500));
                                     let (cur_ch, cur_m) = Self::get_current_channel_and_mode(&interface);
-                                    if !is_dfs_channel(cur_ch) && (cur_ch == target.channel || cur_ch > 0) {
+                                    let cur_freq = Self::get_current_freq_mhz(&interface);
+                                    if cur_ch > 0 && channel_restriction(cur_ch, cur_freq, &channel_flags).is_none() {
                                         auto_ch = cur_ch;
                                         auto_mode = cur_m;
                                         break;
@@ -1185,8 +1451,8 @@ impl HotspotApp {
                                 }
                             } else {
                                 *status_arc.lock().unwrap() = format!(
-                                    "Error: Channel {} is DFS restricted. Failed to switch to alternative channel {}.",
-                                    auto_ch, target.channel
+                                    "Error: Channel {} is AP-restricted ({}). Failed to switch to alternative channel {}.",
+                                    auto_ch, active_reason, target.channel
                                 );
                                 *running_arc.lock().unwrap() = false;
                                 ctx.request_repaint();
@@ -1195,8 +1461,8 @@ impl HotspotApp {
                         }
                     } else {
                         *status_arc.lock().unwrap() = format!(
-                            "Error: Channel {} is a DFS radar channel. No working non-DFS channels were found for '{}'.",
-                            auto_ch, active_ssid
+                            "Error: Channel {} is AP-restricted ({}). No AP-capable channels were found for '{}'.",
+                            auto_ch, active_reason, active_ssid
                         );
                         *running_arc.lock().unwrap() = false;
                         ctx.request_repaint();
@@ -1204,8 +1470,8 @@ impl HotspotApp {
                     }
                 } else {
                     *status_arc.lock().unwrap() = format!(
-                        "Error: Channel {} is a DFS radar channel where AP mode is restricted. Enable 'Auto-resolve DFS' or select a non-DFS channel.",
-                        auto_ch
+                        "Error: Channel {} is AP-restricted ({}). Enable 'Auto-switch Wi-Fi' or connect on an AP-capable channel.",
+                        auto_ch, active_reason
                     );
                     *running_arc.lock().unwrap() = false;
                     ctx.request_repaint();
@@ -1257,29 +1523,40 @@ impl HotspotApp {
                     };
                     (ch, auto_mode)
                 }
-                BandMode::Force2_4GHz => {
-                    let ch = if custom_channel != "Auto" {
-                        custom_channel.parse::<u32>().unwrap_or(6)
+                BandMode::Force2_4GHz | BandMode::Force5GHz => {
+                    let five = band_mode == BandMode::Force5GHz;
+                    let preferred = if five { 149 } else { 6 };
+                    let allowed = allowed_ap_channels(five, &channel_flags);
+                    let default_ch = if allowed.contains(&preferred) {
+                        preferred
                     } else {
-                        6
+                        allowed.first().copied().unwrap_or(preferred)
                     };
-                    (ch, "g")
-                }
-                BandMode::Force5GHz => {
                     let ch = if custom_channel != "Auto" {
-                        custom_channel.parse::<u32>().unwrap_or(149)
+                        custom_channel.parse::<u32>().unwrap_or(default_ch)
                     } else {
-                        149
+                        default_ch
                     };
-                    (ch, "a")
+                    (ch, if five { "a" } else { "g" })
                 }
             };
 
-            // Reject DFS channels explicitly
-            if is_dfs_channel(channel) {
+            // Reject channels where the regulatory domain forbids AP mode (DFS/radar, no-IR, disabled)
+            if let Some(reason) = ap_restriction(channel, &channel_flags) {
+                let suggest = |five: bool| {
+                    let v = allowed_ap_channels(five, &channel_flags);
+                    if v.is_empty() {
+                        "none".to_string()
+                    } else {
+                        v.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ")
+                    }
+                };
                 *status_arc.lock().unwrap() = format!(
-                    "Error: Channel {} is a DFS radar channel. Hotspot (AP mode) is prohibited on DFS channels by regulatory rules. Please choose a non-DFS channel (e.g. 5GHz: 36-48, 149-165, or 2.4GHz: 1, 6, 11).",
-                    channel
+                    "Error: Channel {} is {} in the current regulatory domain, so hotspot (AP mode) cannot use it. AP-capable channels: 5 GHz [{}], 2.4 GHz [{}].",
+                    channel,
+                    reason,
+                    suggest(true),
+                    suggest(false)
                 );
                 *running_arc.lock().unwrap() = false;
                 ctx.request_repaint();
@@ -1377,7 +1654,7 @@ impl HotspotApp {
                 if !status.success() {
                     let log_content = std::fs::read_to_string(hostapd_log_path).unwrap_or_default();
                     let err_reason = if log_content.contains("not allowed for AP mode") || log_content.contains("NO-IR") || log_content.contains("RADAR") {
-                        format!("Channel {} is restricted by radar/DFS regulations. AP mode cannot transmit on DFS channels.", channel)
+                        format!("Channel {} is restricted by regulatory rules (DFS/radar or no-IR). AP mode cannot transmit on it.", channel)
                     } else if log_content.contains("Failed to set beacon parameters") {
                         format!("Channel conflict! Hotspot channel ({}) does not match active Wi-Fi channel ({}). Hardware only supports 1 channel synthesizer.", channel, auto_ch)
                     } else {
@@ -1429,12 +1706,13 @@ impl HotspotApp {
                     watchdog_ctx.request_repaint();
 
                     // 2. Upstream Fail-Safe: Check active Wi-Fi channel & SSID
-                    let (cur_ssid, cur_ch, cur_mode, is_dfs) = Self::detect_active_wifi_details(&watchdog_iface);
+                    let wd_flags = query_channel_flags(&watchdog_iface);
+                    let (cur_ssid, cur_ch, cur_mode, is_dfs) = Self::detect_active_wifi_details(&watchdog_iface, &wd_flags);
                     if cur_ch > 0 && cur_ch != last_station_ch {
                         // User switched upstream Wi-Fi network or AP!
                         if is_dfs {
                             *watchdog_status.lock().unwrap() = format!(
-                                "⚠️ Upstream Wi-Fi switched to '{}' on DFS Channel {}. Hotspot paused to avoid hardware synthesizer conflict.",
+                                "⚠️ Upstream Wi-Fi switched to '{}' on AP-restricted Channel {} (DFS/no-IR). Hotspot paused to avoid hardware synthesizer conflict.",
                                 cur_ssid, cur_ch
                             );
                             watchdog_ctx.request_repaint();
