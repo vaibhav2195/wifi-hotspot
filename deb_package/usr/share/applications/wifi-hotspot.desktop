@@ -6,3 +6,5 @@ Icon=network-wireless-hotspot
 Terminal=false
 Type=Application
 Categories=Network;Settings;
+SingleMainWindow=true
+StartupWMClass=wifi-hotspot
