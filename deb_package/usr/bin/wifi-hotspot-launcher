@@ -1,6 +1,12 @@
 #!/bin/sh
+# If an instance is already running, bring its window to the front instead of
+# starting a second one (and without asking for the password again).
+if /usr/bin/wifi-hotspot --activate-existing; then
+    exit 0
+fi
+
 if [ "$(id -u)" -ne 0 ]; then
-    pkexec /usr/bin/wifi-hotspot "$@"
+    exec pkexec /usr/bin/wifi-hotspot "$@"
 else
-    /usr/bin/wifi-hotspot "$@"
+    exec /usr/bin/wifi-hotspot "$@"
 fi

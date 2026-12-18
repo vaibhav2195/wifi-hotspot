@@ -1,6 +1,6 @@
 # Maintainer: Vaibhav Sharma <vaibhav.sharma.2195@gmail.com>
 pkgname=wifi-hotspot
-pkgver=2.0.0
+pkgver=2.1.1
 pkgrel=1
 pkgdesc="Lightweight concurrent Linux Wi-Fi Hotspot GUI application (Rust + egui)"
 arch=('x86_64' 'aarch64')
